@@ -38,6 +38,10 @@ Upgrade Steps
 
     ``tutor local do dbt -c 'run-operation remove_deprecated_models' --only_changed False``
 
+    .. warning::
+
+       Skip this step if you are upgrading to v9.0 or v9.1: it drops the ``course_enrollment`` table. See :ref:`upgrade-v8-to-v9`.
+
 Larger installations with 10s or 100s of millions of xAPI events should try this process on an identical staging environment before running in production as there are a large number of factors that can affect the upgrade process such as ClickHouse configuration, the version you are upgrading from, and the size of your data set.
 
 In a case where the release has special instructions, such as when new xAPI transforms have been added and you may need to replay tracking logs, they will be included in the release announcement.
@@ -57,8 +61,126 @@ v1.x             Nutmeg through Quince
 v2.x             Redwood through Teak
 v3.x             Ulmo
 v4.x or v5.x     Verawood
-v6.x             Willow and later
+v6.x to v9.x     Willow and later
 ===============  ======================================
+
+
+Upgrading to v9.2
+-----------------
+
+New Dashboard
+=============
+
+Aspects v9.2 adds the Competency Dashboard, which reports on the competency data stored by openedx-core. It has two tabs: Overview, with the mastery status per competency, mastery over time and time to mastery, and Learner Assessment, with grade distribution, assessment engagement, learner progress and a gradebook. This version uses aspects-dbt v10.0.0, which adds the models the dashboard reads.
+
+The Learner Assessment tab shows learner-level data, so it is listed in the new ``ASPECTS_PII_DASHBOARD_TABS`` setting and is removed when the dashboard is imported unless ``ASPECTS_ENABLE_PII`` is enabled. On a default installation, the dashboard only has the Overview tab.
+
+The dashboard reads the competency criterion tables added in v9.1. If you are upgrading from a version before v9.1, follow the v9.1 instructions below as well, to load the existing criteria and statuses.
+
+
+Upgrading to v9.1
+-----------------
+
+New Sinks
+=========
+
+Aspects v9.1 adds two event sink tables for competency criteria: ``competency_criterion``, which stores each criterion with its effective mastery rule, and ``student_competency_criterion_status``, which stores each learner's status on a criterion. Their sinks are enabled by default, and ``tutor [local/dev/k8s] do init -l aspects`` creates the tables. This version installs platform-plugin-aspects v4.1.
+
+The ``competency_criterion`` sink also requires openedx-core 1.33.0 or later in the LMS. With an older version of openedx-core, this sink stays disabled.
+
+These sinks only send data when a criterion, a rule profile or a learner status is saved. Load the existing criteria and statuses once after running ``init``:
+
+.. code-block:: bash
+
+    tutor [local/dev/k8s] do dump_data_to_clickhouse --service lms --options "--object competency_criterion"
+    tutor [local/dev/k8s] do dump_data_to_clickhouse --service lms --options "--object student_competency_criterion_status"
+
+If you skip this step, criteria and statuses saved before the upgrade are missing from ClickHouse, and the Competency Dashboard added in v9.2 leaves them out of both of its tabs.
+
+Deleted criteria are not removed from ClickHouse. This does not affect the reports, since openedx-core only allows deleting a criterion when no learner has a status on it.
+
+
+.. _upgrade-v8-to-v9:
+
+Upgrading v8.x to v9.x
+----------------------
+
+Breaking Changes
+================
+
+The ``event_sink.course_enrollment`` table no longer has the ``username`` and ``user_id`` columns. These columns were populated regardless of the ``ASPECTS_ENABLE_PII`` setting, and they were not cleared when PII was disabled or when a user was retired. Learners in this table are now identified only by their xAPI ``actor_id``, so the table contains no PII and can be joined with the xAPI tables and the other learner sinks whether PII is enabled or not. See `tutor-contrib-aspects#1403 <https://github.com/openedx/tutor-contrib-aspects/issues/1403>`_ for details.
+
+Key changes:
+
+- ``tutor [local/dev/k8s] do init -l aspects`` drops and recreates the ``course_enrollment`` table. Existing rows are not copied over, which is how the usernames are removed, so the table is empty after the upgrade.
+- This version installs platform-plugin-aspects v4, which must be upgraded together with tutor-contrib-aspects; ``tutor images build openedx`` takes care of this. Versions of platform-plugin-aspects before v4 cannot write to the new table, and v4 cannot write to the old one, so enrollment changes are lost until both are upgraded.
+- If you are upgrading to v9.0 or v9.1, skip step 7 (``remove_deprecated_models``) of the upgrade steps above. With the default ``DBT_BRANCH`` of those versions, it drops the new ``course_enrollment`` table. This is fixed in v9.2, which uses aspects-dbt v10.0.0, so you can also avoid the problem by upgrading directly to v9.2 or later.
+- If you have custom datasets, charts or dbt models that use ``course_enrollment.username`` or ``course_enrollment.user_id``, update them to use ``actor_id`` instead.
+
+Load the existing enrollments once after running ``init``:
+
+.. code-block:: bash
+
+    tutor [local/dev/k8s] do dump_data_to_clickhouse --service lms --options "--object course_enrollment"
+
+Until this command finishes, enrollment reports only include enrollments that changed after the upgrade. On large installations it can take a long time and put extra load on MySQL, since it creates an xAPI ``actor_id`` for every enrolled learner that does not have one yet. Run it outside peak hours, and use the ``--batch_size`` and ``--sleep_time`` options to spread out the load.
+
+If you already ran step 7 on v9.0 or v9.1, the ``course_enrollment`` table is gone, and running ``init`` again does not recreate it because the ClickHouse migrations are already applied. Mark the migrations as applied only up to the one before the table was recreated, run ``init`` to apply them again, and then load the enrollments with the command above:
+
+.. code-block:: bash
+
+    tutor [local/dev/k8s] do alembic -c "stamp 0045"
+    tutor [local/dev/k8s] do init -l aspects
+
+Running the later migrations again is safe: they only create tables that do not exist yet.
+
+ClickHouse backups and snapshots taken before the upgrade still contain usernames. Handle them according to your data retention policy.
+
+
+Upgrading v7.x to v8.x
+----------------------
+
+Breaking Changes
+================
+
+Aspects v8.0 adds two event sink tables for competency statuses: ``student_competency_status`` and ``student_competency_course_status``. Their sinks are enabled by default, and ``tutor [local/dev/k8s] do init -l aspects`` creates the tables. This version installs platform-plugin-aspects v3.
+
+The competency sinks also require a version of openedx-core with competency-based education support in the LMS. With an older version of openedx-core, these sinks stay disabled.
+
+The ``dim_most_recent_taxonomies`` model has a new ``taxonomy_type`` column, which is ``competency`` for competency taxonomies and ``tags`` for all others. dbt does not add columns to existing materialized views, so you will need to rebuild this model and the models that depend on it. Do this after running ``init``, since ``init`` applies the ClickHouse migrations this command depends on:
+
+.. code-block:: bash
+
+    tutor [local/dev/k8s] do dbt --only_changed False -c 'run --full-refresh --select dim_most_recent_taxonomies+'
+
+Taxonomies loaded before the upgrade have ``tags`` as their type until they are loaded again. Load them once after running ``init``:
+
+.. code-block:: bash
+
+    tutor [local/dev/k8s] do dump_data_to_clickhouse --service cms --options "--object taxonomy"
+
+The competency status sinks only send data when a learner status is saved. Load the existing statuses once after running ``init``:
+
+.. code-block:: bash
+
+    tutor [local/dev/k8s] do dump_data_to_clickhouse --service lms --options "--object student_competency_status"
+    tutor [local/dev/k8s] do dump_data_to_clickhouse --service lms --options "--object student_competency_course_status"
+
+
+Upgrading v6.x to v7.x
+----------------------
+
+New Sinks
+=========
+
+Aspects v7.0 adds two event sink tables for catalog pathways: ``catalog_pathway`` and ``pathway_enrollment``. Their sinks are enabled by default, and ``tutor [local/dev/k8s] do init -l aspects`` creates the tables. This version installs platform-plugin-aspects v2.2, which writes to these tables, so run ``init`` as part of the same upgrade.
+
+These sinks only send data when a pathway or a pathway enrollment is saved. Load the existing pathways and enrollments once after running ``init``:
+
+.. code-block:: bash
+
+    tutor [local/dev/k8s] do dump_data_to_clickhouse --service lms --options "--object catalog_pathway"
+    tutor [local/dev/k8s] do dump_data_to_clickhouse --service lms --options "--object pathway_enrollment"
 
 
 Upgrading v5.x to v6.x
@@ -68,6 +190,15 @@ Breaking Changes
 ================
 
 Aspects now uses frontend-base v2.0 for In Context Metrics (Studio) and the Reports tab in Instructor Dashboard. This version of Aspects will only work starting with Willow.
+
+
+Upgrading to v5.1
+-----------------
+
+Breaking Changes
+================
+
+When ``ASPECTS_ENABLE_PII`` is disabled (the default), ``tutor [local/dev/k8s] do init -l aspects`` truncates the ClickHouse tables listed in ``EVENT_SINK_PII_MODELS`` (by default ``user_profile`` and ``external_id``; ``auth_user`` is also listed, but it has no ClickHouse table). This means any PII collected while the setting was enabled, or left over from earlier versions, is removed the first time you run ``init`` after upgrading. If you want to keep this data, enable ``ASPECTS_ENABLE_PII`` before running ``init``.
 
 
 Upgrading v4.x to v5.x
