@@ -19,17 +19,27 @@ increase costs by needing to run more workers", with a solution that is reliable
 lightweight (no Kafka). It names three change data capture (CDC) tools: PeerDB, Altinity Sink Connector Lightweight and
 mysql_ch_replicator.
 
-A proof of concept compared CDC and a transactional outbox (`platform-plugin-aspects#288`_) for course enrollments, in
-the same ``tutor dev`` environment and with the same criteria (MySQL 8.4.11, ClickHouse 25.8.11, connector
-``altinity/clickhouse-sink-connector:2.11.0-lt`` with Debezium 3.1.3):
+A proof of concept compared, for course enrollments, CDC with two of those tools and a transactional outbox
+(`platform-plugin-aspects#288`_), in the same ``tutor dev`` environment and with the same tests (MySQL 8.4.11,
+ClickHouse 25.8.11). With both CDC tools, the tool copies ``student_courseenrollment`` and ``auth_user`` from the MySQL
+binary log into ReplacingMergeTree tables in ClickHouse, and two materialized views build ``course_enrollment`` rows
+from the copies:
 
-* **CDC.** The connector reads the MySQL binary log for ``student_courseenrollment`` and ``auth_user`` and keeps a
-  ReplacingMergeTree copy of each in ClickHouse. Two materialized views build ``course_enrollment`` rows from the copies.
-  The row reached ClickHouse 0.17 s after the change (today's sink: 0.26 s). The connector recovered by itself from
-  every outage tried: connector stopped (delivered 7.8 s after start), ClickHouse down for 4 minutes (7.5 s after it came
-  back) and binary log purged (it took a new snapshot by itself in 5.4 s). Nothing was lost. It also delivered what
-  today's sink never sees: mode changes, username changes, changes made directly in MySQL and every intermediate state.
-  It needed about 250 lines in Tutor and 230 in dbt, and none in the LMS.
+* **CDC with Altinity Sink Connector Lightweight** (``2.11.0-lt``, Debezium 3.1.3). The row reached ClickHouse 0.17 s
+  after the change (today's sink: 0.26 s). The connector recovered by itself from every outage tried: connector stopped
+  (delivered 7.8 s after start), ClickHouse down for 4 minutes (7.5 s after it came back) and unread binary log purged
+  (it took a new snapshot by itself in 5.4 s). Nothing was lost. It also delivered what today's sink never sees: mode
+  changes, username changes, changes made directly in MySQL and every intermediate state. A column filter kept
+  ``auth_user`` down to ``id`` and ``username``, so logins added no rows. It needed about 250 lines in Tutor and 230 in
+  dbt, and none in the LMS.
+* **CDC with mysql_ch_replicator** (``0.1.16``). It is a lighter Python service with a short configuration, and it
+  handled the initial copy, the LMS and direct MySQL changes, the tool being stopped (10.3 s after start) and the
+  ClickHouse outage (10.6 s after it came back) without manual steps. Its latency was 1.77 s, because it batches, and it
+  collapses the versions of a row inside a batch. When the unread binary log was purged, the change never arrived: the
+  tool kept showing as running while it looped on a MySQL error, later changes were not replicated either, and recovery
+  needed a manual reset that truncates the copies. It has no column filter, so ``auth_user`` reached ClickHouse with
+  password hashes, emails and names, and every login added one ``course_enrollment`` row per enrollment of the user.
+  It keeps its position in a persistent volume.
 * **Outbox.** It reuses the serializers and lost nothing, but it writes inside every LMS transaction, needs a scheduler,
   delivers on the next run plus about 10 s, and collapses the changes made between runs (42 changes became 1 row).
 * **Today's sink** lost the change made while ClickHouse was down, and never sent mode changes or direct MySQL changes.
@@ -121,7 +131,8 @@ Consequences
   and SQL versions must be kept in sync.
 * A new service runs: one JVM container with about 0.5–1 GiB of memory. In Kubernetes it is a single-replica Deployment
   with the ``Recreate`` strategy, since there must be only one writer, with a ConfigMap and a Secret and no volume. This
-  layout has not been built yet.
+  layout has not been built yet. The connector needed several non-default settings to recover by itself (connection
+  pool, retry limit and snapshot mode).
 * MySQL needs the binary log in ``ROW`` format with ``binlog_row_image = FULL`` (the MySQL 8 defaults), a retention of
   several days, and a user with ``REPLICATION SLAVE``, ``REPLICATION CLIENT`` and ``SELECT``, created by the init job.
   Operators of managed MySQL (for example RDS) must check the format and the retention.
@@ -134,9 +145,7 @@ Consequences
 * A pull request to the platform creates the xAPI ``ExternalId`` at registration, with a backfill command.
 * Courses, course blocks and CCX keep the Celery sink of :doc:`0011_course_block_data`.
 * Before this decision is accepted, the connector must be validated at scale: the initial snapshot of a large
-  enrollment table, bulk enrollment bursts, and the JVM memory use. mysql_ch_replicator has not been tested yet. It is
-  listed for information: a proof of concept with it will be compared with these results, and this ADR will be updated
-  with its findings while it is proposed, which may change the chosen tool.
+  enrollment table, bulk enrollment bursts, and the JVM memory use.
 
 Rejected Alternatives
 *********************
@@ -158,13 +167,22 @@ ClickHouse. They may suit small dimension tables, not enrollments.
 
 **PeerDB.** It needs Temporal, a PostgreSQL catalog and S3 staging, too heavy to run alongside Tutor.
 
+**mysql_ch_replicator.** It is lighter than the Altinity connector, needs almost no tuning, and does not produce the
+``time_last_dumped`` tie. It was rejected after the proof of concept because it does not recover from an expired binary
+log: it stays running but stuck, without failing, so the outage is silent, and recovery is manual. It also has no column
+filter, so personal information and password hashes of every user would be copied, and changes to columns that no sink
+uses, such as logins, add rows. It needs a persistent volume, inserts by column position (so the copies must mirror
+every MySQL schema change), and is a young project with one main maintainer.
+
 References
 **********
 
 * `Issue #444`_: options for replacing the platform-plugin-aspects data sinks.
 * `platform-plugin-aspects#288`_: transactional outbox proposal, closed in favor of this decision.
-* Proof of concept: `tutor-contrib-aspects branch`_ (connector, copies, settings) and `aspects-dbt branch`_
-  (materialized views and backfill).
+* Proof of concept with the Altinity connector: `tutor-contrib-aspects branch`_ (connector, copies, settings) and
+  `aspects-dbt branch`_ (materialized views and backfill).
+* Proof of concept with mysql_ch_replicator: `tutor-contrib-aspects mysql_ch_replicator branch`_ and
+  `aspects-dbt mysql_ch_replicator branch`_.
 * `Altinity Sink Connector`_.
 * :doc:`0009_pii`, :doc:`0011_course_block_data`, :doc:`0012_clickhouse_dbt`, :doc:`0013_clickhouse_experimental`.
 
@@ -172,4 +190,6 @@ References
 .. _platform-plugin-aspects#288: https://github.com/openedx/platform-plugin-aspects/pull/288
 .. _tutor-contrib-aspects branch: https://github.com/eduNEXT/tutor-contrib-aspects/tree/and/platform-enrollment-view
 .. _aspects-dbt branch: https://github.com/andrey-canon/aspects-dbt/tree/and/platform-enrollment-view
+.. _tutor-contrib-aspects mysql_ch_replicator branch: https://github.com/eduNEXT/tutor-contrib-aspects/tree/and/platform-replication-mysql-ch-replicator
+.. _aspects-dbt mysql_ch_replicator branch: https://github.com/andrey-canon/aspects-dbt/tree/and/platform-enrollment-view-mysql-ch-replicator
 .. _Altinity Sink Connector: https://github.com/Altinity/clickhouse-sink-connector
