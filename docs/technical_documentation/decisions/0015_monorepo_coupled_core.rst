@@ -4,7 +4,7 @@
 Status
 ******
 
-Proposed
+Draft
 
 Context
 *******
@@ -30,7 +30,7 @@ Decisions
 
 The four packages move into this repository (`openedx-aspects`_), which already holds the
 documentation and the general Aspects issues. Each one lives in a folder at the root named exactly
-as its repository (Tutor recognises the ``platform-plugin-aspects`` mount by that name)::
+after its repository (Tutor recognizes the ``platform-plugin-aspects`` mount by that name)::
 
     openedx-aspects/
     ├── docs/                     # global documentation and decisions
@@ -44,41 +44,50 @@ packaging, documentation and CI, and is still published and installed on its own
 and dependency conflicts of merging packages do not apply. The decisions of a package stay in its
 own docs folder; the decisions that apply to all of Aspects stay in the root docs.
 
-The git history of each repository is brought into its folder as completely as the tools allow
-(``git filter-repo`` or ``git subtree``), and its old tags are renamed to the tag format of the
-monorepo (see Versioning and release): ``v3.0.0`` of platform-plugin-aspects becomes
-``platform-plugin-aspects-v3.0.0``. The repositories that move in are archived and point to this
-one.
+The git history of each repository is brought into its folder as completely as the tools allow, with
+``git filter-repo``: every commit is rewritten into the folder of the package, and the old tags of
+the repository are renamed to the tag format of the monorepo (see Versioning and release):
+``v3.0.0`` of platform-plugin-aspects becomes ``platform-plugin-aspects-v3.0.0``. The repositories
+that move in are archived and point to this one.
 
 **Continuous integration**
 
 GitHub only runs the workflows of the root ``.github`` folder, so the CI of each package moves
 there, one workflow per package and purpose, scoped to its folder by working directory and path
-filters: a change to one package does not run the pipelines of the others.
+filters: a change to one package does not run the pipelines of the others, except the integration
+test described next.
 
 The Tutor integration test of tutor-contrib-aspects (image build, init jobs, migrations, dbt, test
 data, plugin commands, Superset asset import and dashboard performance checks) runs on every pull
-request that changes a package, in its local, dev and Kubernetes variants, with the code of that
-same commit instead of the released versions pinned by tutor-contrib-aspects (except on the pin
-pull requests described below, where it installs the pinned tags). Path filters skip it for pull
-requests that only change documentation, in the root ``docs`` folder or in the ``docs`` folder of a
-package.
+request, except those that only change documentation (the root ``docs`` folder or the ``docs``
+folder of a package). Maintenance branches cut from a tag from before the migration have their own
+rules (see Backports). The documentation-only skip is decided inside the workflow from the changed
+files, not with workflow-level path filters, so that the check still reports a result and branch
+protection can require it.
+
+It runs against the three Tutor deployments it already covers (``tutor local``, ``tutor dev`` and
+``tutor k8s``) with the code of that same commit instead of the released versions pinned by
+tutor-contrib-aspects, except on the pin pull requests (see The pin pull request).
 
 * platform-plugin-aspects is added as a Tutor mount of its folder, which overrides the pinned
   version in the images. In the development image, where tutor-contrib-aspects installs the pinned
   version after the mounts, a Tutor plugin used only in CI installs the folder again.
-* aspects-dbt is cloned from this repository at the branch under test, and dbt runs from its
-  subfolder.
+* aspects-dbt is cloned from the repository of the pull request (this one or its fork) at its head
+  branch, because ``DBT_BRANCH`` takes a branch or a tag and not a commit, and dbt runs from its
+  subfolder. It therefore runs the head of the pull request, without what has merged into the base
+  branch since.
 * xapi-db-load is installed from its subfolder at the commit under test.
 
 The integration test logs where each package was installed from and fails when one of them does
-not come from its folder.
+not come from the source under test.
+
+The image build workflow of tutor-contrib-aspects keeps building the release images with the pinned
+versions and keeps publishing them; the integration test covers the images built from the folders.
 
 **Installation and extension points**
 
 Each package keeps its name and the way it is distributed; only the place it is installed from
-changes. The packages published to PyPI keep their names, so anyone who installs them by name is
-not affected.
+changes, so anyone who installs a package from PyPI by name is not affected.
 
 .. list-table::
    :header-rows: 1
@@ -102,33 +111,31 @@ not affected.
        aspects-dbt subfolder
 
 No extension point is lost. tutor-contrib-aspects keeps ``DBT_REPOSITORY`` and ``DBT_BRANCH``,
-and adds two settings:
+whose defaults become this repository and the aspects-dbt tag, and adds two settings:
 
 * ``DBT_SUBDIRECTORY``: the path of the dbt project inside the cloned repository. Both the image
   build and the bootstrap script that runs dbt when the aspects container starts clone
   ``DBT_REPOSITORY`` at ``DBT_BRANCH`` and run dbt from that path. Its default is the aspects-dbt
   subfolder of this repository, so an operator who points ``DBT_REPOSITORY`` at their own project
-  also sets it to that project's path (empty for the repository root).
+  must also set it to that project's path (empty for the repository root).
 * ``ASPECTS_XAPI_DB_LOAD_REQUIREMENT``: the requirement used to install xapi-db-load in the aspects
   image, which accepts a git URL with a ref and ``#subdirectory=``.
 
-Operator dbt projects that install aspects-dbt as a git package must add its ``subdirectory`` in
-their ``packages.yml``.
+Operator dbt projects that install aspects-dbt as a git package must change its entry in their
+``packages.yml``: ``git`` to this repository, ``revision`` to an ``aspects-dbt-v<version>`` tag, and
+a new ``subdirectory``.
 
 **Versioning and release**
 
-The image build workflow of tutor-contrib-aspects keeps building the release images with the pinned
-versions and keeps publishing them; the integration test covers the images built from the folders.
-
-Each package has its own version number and follows semantic versioning: its major only follows
-its own API and is not tied to Open edX releases. There is no shared version for all of them, so a
-package is only released when it changes. Versions are computed after the merge, not in the pull
-request, by the semantic-release setup that tutor-contrib-aspects and platform-plugin-aspects
-already use, in its monorepo mode: each package has its own configuration, tags its versions with
-its own prefix, ``<package>-v<version>`` (for example ``platform-plugin-aspects-v3.0.1``), and only
-counts the conventional commits that touch its folder. tutor-contrib-aspects and
-platform-plugin-aspects are published to PyPI; aspects-dbt and xapi-db-load only get the tag, and
-tutor-contrib-aspects references them by it.
+Each package has its own version number and follows semantic versioning: its major changes only on
+breaking changes to its own API, not with Open edX releases. There is no shared version for all of
+them, so a package is only released when it changes. Versions are computed after the merge, not in
+the pull request, by the semantic-release setup that tutor-contrib-aspects and
+platform-plugin-aspects already use, in its monorepo mode: each package has its own configuration,
+tags its versions with its own prefix, ``<package>-v<version>`` (for example
+``platform-plugin-aspects-v3.0.1``), and only counts the conventional commits that touch its folder.
+tutor-contrib-aspects and platform-plugin-aspects are published to PyPI; aspects-dbt and
+xapi-db-load only get the tag, and tutor-contrib-aspects references them by it.
 
 .. list-table::
    :header-rows: 1
@@ -144,33 +151,37 @@ tutor-contrib-aspects references them by it.
    * - Only xapi-db-load
      - xapi-db-load, then tutor-contrib-aspects with the updated pin
    * - Several packages
-     - Each package that changed, then one new version of tutor-contrib-aspects with all the
-       updated pins
+     - Each package that changed, then one new version of tutor-contrib-aspects per pin pull
+       request, with all the updated pins (if tutor-contrib-aspects itself changed, it is released
+       by the merge and again by the pin pull request)
 
-"Then" means when the pin pull request below is merged.
+"Then" means when the pin pull request is merged.
 
 **Compatibility**
 
-Compatibility with Open edX releases is declared per whole major of each package in the
-compatibility table of the documentation, not in the package metadata: every version of a
+Compatibility with Open edX releases is declared per whole major of each package in a compatibility
+table in the documentation of this repository, not in the package metadata: every version of a
 compatible major is compatible.
 
 **The pin pull request**
 
-After the packages changed by a merge are released, the release workflow opens one pull request
-that updates their pins in tutor-contrib-aspects in a single commit. Nothing is committed to the
-pull request branch of the original change, so pull requests from forks work the same way.
+After the packages changed by a merge are released, the release workflow updates their pins in
+tutor-contrib-aspects through one pull request, with a single commit, per branch of
+tutor-contrib-aspects that pins the released major (``main`` or the maintenance branch of an older
+major; see Backports). A new major released from ``main`` is pinned only on ``main``. Nothing is
+committed to the pull request branch of the original change, so pull requests from forks work the
+same way.
 
-* The pin commit carries the highest release type (patch, minor or major) of the packages it
-  updates: a fix gives a fix, a feature a feature, and a major release of aspects-dbt,
-  platform-plugin-aspects or xapi-db-load a breaking change. Merging it releases
-  tutor-contrib-aspects with that release type, so a breaking change in one package always reaches
-  tutor-contrib-aspects as a major release, never as a patch. The release type is decided by the
-  author of the original change through its conventional commit; the workflow only passes it on.
-* The pull request is opened with a token that triggers the CI (a GitHub App), because a pull
-  request opened with the workflow's own token runs no workflows.
-* The integration test runs on it installing the tags just released instead of the package folders,
-  so the versions that tutor-contrib-aspects pins are the versions that were tested together.
+* The type of the pin commit comes from the largest jump between the version pinned for each package
+  and its new version: ``fix:`` for a patch, ``feat:`` for a minor, and a breaking change for a new
+  major of aspects-dbt, platform-plugin-aspects or xapi-db-load. Merging it releases
+  tutor-contrib-aspects with that release type, so a breaking change in one package never reaches
+  tutor-contrib-aspects as a patch.
+* The pull request is opened with a GitHub App token, which triggers the CI, because a pull request
+  opened with the workflow's own token runs no workflows.
+* The integration test runs on it with the tags just released installed instead of the package
+  folders, so the versions that tutor-contrib-aspects pins are the versions that were tested
+  together.
 * It goes through branch protection like any other pull request and is merged by someone with merge
   rights.
 
@@ -181,51 +192,59 @@ latest version of that major: a fix as a patch, a feature as a minor. Since ``ma
 a later major, a backport can never compute a version that ``main`` has released.
 
 * Each package and major has its own maintenance branch, ``release/<package>/v<major>`` (for example
-  ``release/aspects-dbt/v10``). It is cut from the latest tag of that major only when a backport is
-  needed, and reused for later backports. The release workflow releases from it in the same way as
-  from ``main``, and only that package.
-* A backport of aspects-dbt, platform-plugin-aspects or xapi-db-load reaches every major of
-  tutor-contrib-aspects that pins the backported major, on ``main`` or on a maintenance branch, each
-  one as a new version of that major of tutor-contrib-aspects; published versions are never
-  changed. The release workflow opens one pin pull request for each of those majors, tested and
-  merged like any other pin pull request.
+  ``release/aspects-dbt/v10``), cut from the latest tag of that major when it is first needed and
+  reused afterwards. When it is cut, it also gets the CI and release workflows and the
+  semantic-release configuration of ``main``, which a tag from before the migration does not have.
+  The release workflow releases only that package from it, in the same way as from ``main``. A
+  branch cut from a tag from before the migration holds only the folder of that package. On
+  aspects-dbt, platform-plugin-aspects and xapi-db-load, its pull requests therefore run the CI of
+  that package but not the integration test. On tutor-contrib-aspects, the integration test still
+  runs, with the pinned versions of the other packages, whose folders are not there.
+* A backport of aspects-dbt, platform-plugin-aspects or xapi-db-load is pinned as described in The
+  pin pull request, each pin as a new version of that major of tutor-contrib-aspects; published
+  versions are never changed.
 * tutor-contrib-aspects releases only from ``main`` and from its own maintenance branches,
   ``release/tutor-contrib-aspects/v<major>``, one per major, so its versions never repeat. When a
   major that needs a pin pull request has no maintenance branch yet, the release workflow creates it
-  from the latest tag of that major.
+  in the same way, from the latest tag of that major. A branch created from a tag from before the
+  migration also gets the ``DBT_SUBDIRECTORY`` and ``ASPECTS_XAPI_DB_LOAD_REQUIREMENT`` settings, so
+  that it can install the packages from their monorepo tags.
 
 **Translations**
 
-Translations keep the same flow (openedx-translations and Atlas); only the registration of this
-repository in openedx-translations and the paths from which Atlas pulls the translations of
-tutor-contrib-aspects and platform-plugin-aspects change. aspects-dbt has no translations.
+Translations keep the same flow: they are managed in `openedx-translations`_ and pulled into the
+packages with `Atlas`_. Only the registration of this repository in openedx-translations and the
+paths from which Atlas pulls the translations of tutor-contrib-aspects and platform-plugin-aspects
+change. aspects-dbt and xapi-db-load have no translations.
 
 **Documentation**
 
-The documentation of this repository and the README of each package are updated to the monorepo
-paths, installation and release process.
+The documentation of this repository stays the documentation of Aspects, and covers the
+installation and release process of the monorepo. Each package keeps its README in its folder,
+updated to the monorepo paths.
 
 Consequences
 ************
 
 * An incompatible change between packages fails in its own pull request instead of after a
   release, and CI no longer needs fork branches of other repositories to test it.
-* Every pull request that changes a package runs the full integration test, which takes longer than
-  the per-package CI.
+* Every pull request that is not documentation-only runs the full integration test, which takes
+  longer than the per-package CI, except on the maintenance branches of aspects-dbt,
+  platform-plugin-aspects and xapi-db-load cut from a tag from before the migration.
 * The release workflow becomes more complex: per-package semantic-release configuration, tag
-  prefixes, the pin pull requests and the maintenance branches.
-* A change to aspects-dbt, platform-plugin-aspects or xapi-db-load is released in two merges: the
-  change itself, and then its pin pull request, which releases tutor-contrib-aspects.
-* The release workflow needs a GitHub App to open the pin pull requests.
+  prefixes, the pin pull requests opened by a GitHub App, and the maintenance branches.
+* A change to aspects-dbt, platform-plugin-aspects or xapi-db-load reaches a release of
+  tutor-contrib-aspects only after a second merge, that of its pin pull request.
 * The issues and open pull requests of the repositories that move in must be migrated or closed
   before they are archived.
-* Operators with their own dbt project must set ``DBT_SUBDIRECTORY`` along with ``DBT_REPOSITORY``,
-  and those that install aspects-dbt as a git package must add its subdirectory.
+* Operators with their own dbt project must set ``DBT_SUBDIRECTORY`` (empty for the repository
+  root), and those that install aspects-dbt as a git package must update their ``packages.yml``.
 
 Rejected Alternatives
 *********************
 
-* **Keep separate repositories.** The problem described in the context remains.
+* **Keep separate repositories.** No migration and no change for operators, but the problem
+  described in the context remains.
 * **Monorepo inside tutor-contrib-aspects.** It keeps that repository's history and issues, but a
   Tutor plugin repository would hold a dbt project and a Django plugin, and the other packages would
   look like parts of the Tutor plugin. `ADR 14 Project Structure Updates`_ already rejected
@@ -236,6 +255,8 @@ Rejected Alternatives
 * **A new Aspects repository.** All pieces would be at the same level, but every issue would have to
   be migrated, and the new repository would have a name very close to openedx-aspects.
 
+.. _openedx-translations: https://github.com/openedx/openedx-translations
+.. _Atlas: https://github.com/openedx/openedx-atlas
 .. _ADR 8 Project Structure: 0008_project_structure.html
 .. _ADR 14 Project Structure Updates: 0014_project_structure_update.html
 .. _openedx-aspects: https://github.com/openedx/openedx-aspects
