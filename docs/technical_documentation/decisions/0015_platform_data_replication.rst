@@ -128,45 +128,22 @@ connector's maximum throughput.
 
 During the 10k burst the connector used 3.7 % CPU on average and 293 MiB of memory at most.
 
-**Pass thresholds**
+*Baseline.* The measurements at scale above are a baseline taken on a developer laptop. Later runs of the same
+scenario, such as the implementation or a new connector version, are compared against them. Timings depend on the
+machine, so other hardware needs its own baseline.
 
-The connector is validated when, in the scenario above (5.1M enrollments and 1M users), it meets these thresholds. The
-limits were set after the measurements: each one is the measured value plus 50 %, rounded up, so all of them are met
-here (with the proof-of-concept configuration, without tuning and with no memory limit). They are the bar for later
-runs in the same scenario, such as the implementation or a new connector version. Timings depend on the machine, so on
-other hardware the run has to be repeated to set new limits.
+*Not tested.* These cases were not measured:
 
-.. list-table::
-   :header-rows: 1
-   :widths: 50 25 25
-
-   * - Threshold
-     - Limit
-     - Measured
-   * - Initial snapshot duration
-     - under 15 min
-     - 9.2 min
-   * - Re-snapshot duration
-     - under 35 min
-     - 23.2 min
-   * - MySQL read / write p95 during a snapshot, above at rest
-     - under +1 / +15 ms
-     - +0.6 / +9.5 ms
-   * - Table locks during a snapshot
-     - none
-     - none
-   * - Enrollments lost in a burst of up to 10k, also with ClickHouse down 60 s or the connector killed 30 s
-     - 0
-     - 0
-   * - Lag p95 / max in a burst of up to 10k with no outage
-     - under 2 / 4 s
-     - 1.07 / 2.33 s
-   * - Recovery after a ClickHouse or connector outage
-     - by itself, no manual step
-     - by itself
-   * - Connector container memory
-     - under 1.1 GiB
-     - 741 MiB
+* the connector's maximum throughput (see *Bursts*);
+* a busy primary: the effect on MySQL was measured with one small read and one small write per second, so the history
+  length figures say little about production write load;
+* larger installations: a linear projection from the measured re-snapshot, on this hardware, gives about 7.5 hours for
+  100M enrollments;
+* bulk enrollment in a single transaction;
+* a ClickHouse cluster;
+* a memory limit on the connector;
+* recovery after turning GTIDs on under a running connector;
+* production hardware.
 
 The operational cases (snapshot modes, read replica, failover, schema changes, deletes) were run on a small data set
 (27 users, 26 enrollments); their results are in Consequences.
@@ -210,8 +187,15 @@ modulestore. Until then they keep the course publish sink.
 What the connector does when its saved position no longer exists (binary log expired, or a new MySQL server) is a Tutor
 setting (for example ``ASPECTS_PLATFORM_REPLICATION_SNAPSHOT_MODE``). The default, ``when_needed``, takes a new
 snapshot by itself. Large installations can set ``no_data`` or ``never`` so that the connector does not re-read the
-tables on its own, and schedule the snapshot instead. With those modes the connector does not stop: its container keeps
-running and nothing replicates, so the alert must come from monitoring the replication lag.
+tables on its own. With those modes nothing replicates until a snapshot is run, and rows inserted or updated while the
+binary log was missing reach the copies only through that snapshot (deletes do not, see Consequences). Aspects
+documents how to run the snapshot at a time the operator chooses.
+
+**Detecting a stopped replication**
+
+The connector does not exit when it stops replicating, so its container state does not show an outage (see
+Consequences). Aspects ships a way for operators to detect, and alert on, a replication that has stopped or fallen
+behind.
 
 **Same data, not the same rows**
 
@@ -227,10 +211,14 @@ change in the binary log, so it adds rows that today's sinks miss:
 
 * states that change again before the task reads them (the LMS writes an enrollment inactive, then active, within
   milliseconds);
-* changes without a platform signal: in the proof of concept, mode changes, username changes and direct MySQL changes;
-* extra rows after a new snapshot.
+* changes without a platform signal: in the proof of concept, mode changes, username changes and direct MySQL changes.
 
 The extra rows are history, and the models that read the latest version of each record are not affected.
+
+A new snapshot must not write rows for records that did not change. At scale, a re-snapshot wrote about 2 rows per
+enrollment (see Context).
+
+No row may be dropped because a record it needs from another copy, such as its user, is missing there.
 
 For each record, ``time_last_dumped`` must strictly increase in binary log order, so that the latest version can always
 be told apart. Rows of one insert block must not share it. The materialized views derive it from the copy's
@@ -248,16 +236,18 @@ skip them. A sink that already represents a deletion as a row keeps doing so: a 
   ``ASPECTS_ENABLE_PII`` is on.
 * Copies hold only the columns their sink needs. ``auth_user`` is copied with ``id`` and ``username`` only, which the
   enrollment rows already contain today.
-* User retirement keeps deleting the user's rows from the personal information tables, and also from their copies.
-  The retirement deletes every version of the user from these copies, without waiting for a merge.
+* User retirement stays a Celery task triggered by the retirement signal, also after the Celery sinks are removed: CDC
+  can only copy the anonymized rows, and the older versions stay in the copies until something deletes them. The task
+  keeps deleting the user's rows from the personal information tables, and also deletes every version of the user from
+  their copies, without waiting for a merge.
 
 **xAPI identifiers**
 
 Some serializers create the learner's xAPI ``ExternalId`` when it is missing. CDC can only copy what is stored. A
 receiver in platform-plugin-aspects will create the xAPI ``ExternalId`` when a user registers, so it only runs where
 Aspects is installed, and a batched, throttled command in platform-plugin-aspects will create it for existing users.
-This is a prerequisite for the sinks that use ``actor_id`` (pathway enrollments and competencies), not for course
-enrollments.
+A failure creating the ``ExternalId`` must not affect the registration. This is a prerequisite for the sinks that use
+``actor_id`` (pathway enrollments and competencies), not for course enrollments.
 
 **Switching each sink**
 
@@ -268,6 +258,12 @@ enrollments.
 * A sink joins the default list once it is validated. After one release with CDC as the default, its Celery sink is
   deprecated through the Open edX deprecation process and removed.
 
+**Supported platform versions**
+
+Each Aspects release declares the platform versions it supports, based on the integration test of each sink moved to
+CDC (see Consequences). Aspects does not enable replication on a platform version that the installed Aspects release
+does not support.
+
 Consequences
 ************
 
@@ -277,16 +273,18 @@ Consequences
   10k burst; today's sink lost 665 and 1 enrollments in the same runs.
 * Each sink's serializer is rewritten as SQL in aspects-dbt, with a comparison test. While both paths exist, the Python
   and SQL versions must be kept in sync.
-* A new service runs: one JVM container. At scale it used at most 741 MiB of container memory during the initial
-  snapshot, and 293 MiB during a 10k burst. No memory limit was set: nobody configures the heap, the JVM sizes it by
-  itself at start to a quarter of the memory it sees (the host's, or the container's limit if there is one). In
-  Kubernetes it is a single-replica Deployment with the ``Recreate`` strategy, since there must be only one writer, with
-  a ConfigMap and a Secret and no volume. This layout has not been built yet. The connector needed several non-default
-  settings to recover by itself (connection pool, retry limit and snapshot mode).
+* A new service runs: one JVM container. At scale, with no memory limit, it used at most 351 MiB of heap and 741 MiB
+  of container memory during the initial snapshot, and 293 MiB of container memory during a 10k burst. The JVM sized
+  its heap by itself, to a quarter of the memory it sees; under a container limit that heap can be smaller than what
+  the snapshot used. The heap must therefore be set explicitly, and the connector's memory requirement is stated only
+  after a snapshot has run under the real container limit. In Kubernetes it is a single-replica Deployment with the
+  ``Recreate`` strategy, since there must be only one writer, with a ConfigMap and a Secret and no volume. This layout
+  has not been built yet. The connector needed several non-default settings to recover by itself (connection pool,
+  retry limit and snapshot mode).
 * The connector retries inside the JVM: in every failure seen (expired binary log with ``no_data`` or ``never``, a
   renamed column, an added column, GTIDs turned on under it) its container stayed running with no restarts while
-  nothing replicated. Operators must monitor its replication lag and the size of the copies; the container state does
-  not show an outage.
+  nothing replicated. Operators must alert on the detection that Aspects ships (see Decision) and watch the size of the
+  copies.
 * MySQL needs the binary log in ``ROW`` format with ``binlog_row_image = FULL`` (the MySQL 8 defaults, as in the MySQL
   that Tutor runs), a retention of several days, and a user with ``REPLICATION SLAVE``, ``REPLICATION CLIENT`` and
   ``SELECT``, created by the init job.
@@ -303,13 +301,12 @@ Consequences
   through a replica added about 0.03 s of lag (p50 0.358 s against 0.324 s from the primary). This needs a replica
   that writes its own binary log, which Aurora replicas do not.
 * On a MySQL failover without GTIDs, the saved position does not exist on the new server, so the connector takes a new
-  snapshot (nothing lost, extra rows). With GTIDs on before the connector first starts, it resumes from its GTID set
-  with no snapshot and no extra rows. Turning GTIDs on under a running connector makes it fail on its next restart
-  (``NullPointerException`` on the GTID set) until it takes a new snapshot. Installations with replicas or failover
-  should run with GTIDs.
+  snapshot (nothing lost; in the test it also wrote extra rows). With GTIDs on before the connector first starts, it
+  resumes from its GTID set with no snapshot and no extra rows. Turning GTIDs on under a running connector makes it
+  loop on a ``NullPointerException`` on the GTID set after its next restart, and nothing replicates; how to recover was
+  not tested. Installations with replicas or failover should run with GTIDs.
 * If the binary log expires while the connector is stopped, with ``when_needed`` it takes a new snapshot: the copied
-  tables are read again on the server it reads from, and the ``event_sink`` tables get extra rows. At scale this is the
-  worst case: 23 minutes and about 2 extra rows per enrollment for 5.1M enrollments and 1M users.
+  tables are read again on the server it reads from. At scale this took 23 minutes for 5.1M enrollments and 1M users.
 * Rows deleted in MySQL while the binary log was missing are not seen by the new snapshot: they stay in the copies, and
   the latest ``event_sink`` row stays as it was (tested with an enrollment and a user). This matters for pathways,
   where the deletion is the data; the plan for it (for example a reconciliation after a snapshot) comes with the
@@ -323,9 +320,10 @@ Consequences
     the copy); with an explicit column list the plain ``ALTER TABLE`` replicated normally;
   * gh-ost refuses ``student_courseenrollment``, because other tables have foreign keys to it.
 
-  When a platform release changes a copied table, the Aspects maintainers must ship an Alembic migration for the copy
-  and a change to its materialized view. This is recurring manual work. An integration test for each sink moved to
-  CDC, run against the platform release and changing a copied column, is required to catch it.
+  When a platform release changes a copied table, the Aspects release that supports it must ship, together, an Alembic
+  migration for the copy, a change to its materialized view and the updated column list. This is recurring manual
+  work. An integration test for each sink moved to CDC, run against the platform release and changing a copied column,
+  is required to catch it before that platform release is supported (see Supported platform versions).
 * A pull request to platform-plugin-aspects creates the xAPI ``ExternalId`` at registration, with a backfill command.
 * Courses, course blocks and CCX keep the Celery sink of :doc:`0011_course_block_data`.
 
