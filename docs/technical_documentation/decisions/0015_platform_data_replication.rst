@@ -159,7 +159,7 @@ Decision
 Every event sink whose data lives in MySQL will be delivered to ClickHouse by log-based CDC with the Altinity Sink
 Connector Lightweight, instead of one Celery task per change:
 
-* course enrollments (the first one, validated by the proof of concept);
+* course enrollments (the first one, tested by the proof of concept);
 * learner profiles and external identifiers (personal information);
 * tags, taxonomies and object tags;
 * pathways and pathway enrollments;
@@ -236,10 +236,22 @@ skip them. A sink that already represents a deletion as a row keeps doing so: a 
   ``ASPECTS_ENABLE_PII`` is on.
 * Copies hold only the columns their sink needs. ``auth_user`` is copied with ``id`` and ``username`` only, which the
   enrollment rows already contain today.
-* User retirement stays a Celery task triggered by the retirement signal, also after the Celery sinks are removed: CDC
-  can only copy the anonymized rows, and the older versions stay in the copies until something deletes them. The task
-  keeps deleting the user's rows from the personal information tables, and also deletes every version of the user from
-  their copies, without waiting for a merge.
+* User retirement stays a Celery task triggered by the retirement signal, also after the Celery sinks are removed. While
+  no sink is delivered by CDC, it works as today. Once one is, the connector also copies ``auth_user``, and the task
+  changes as follows:
+
+  * The retirement signal comes before the platform anonymizes the user, so the task waits until the copies in
+    ``platform`` of the tables that the platform anonymizes hold the anonymized version; otherwise a connector that is
+    behind would write the older versions back after the delete.
+  * Then it deletes the older versions of the user from the copies in ``platform``, keeping the latest one, without
+    waiting for a merge, and keeps deleting the user's rows from the ``event_sink`` personal information tables. From
+    the copy of a table that the platform does not anonymize, such as ``ExternalId``, it deletes every version of the
+    user; a later snapshot copies it again, as ``dump_data_to_clickhouse`` does today.
+  * The proposal is that the task checks the copies of the tables that the platform anonymizes for the anonymized
+    version (in the ``auth_user`` copy, the retired username, which the platform stores before it anonymizes the user)
+    and retries with an increasing delay until it is there. A task that runs out of retries is logged. That happens
+    while the replication is stopped or far behind, which the detection above already reports, or when the platform's
+    retirement did not complete.
 
 **xAPI identifiers**
 
@@ -252,11 +264,36 @@ A failure creating the ``ExternalId`` must not affect the registration. This is 
 **Switching each sink**
 
 * One Tutor setting turns the connector on (for example ``ASPECTS_ENABLE_PLATFORM_REPLICATION``), and a list selects the
-  sinks delivered by CDC (for example ``ASPECTS_PLATFORM_REPLICATION_MODELS``). Both are off by default.
+  sinks delivered by CDC (for example ``ASPECTS_PLATFORM_REPLICATION_MODELS``).
 * For each sink in the list, Tutor adds its tables to the connector, enables its materialized views and turns off its
-  Celery sink (``EVENT_SINK_CLICKHOUSE_<MODEL>_ENABLED = False``), so that no change lands twice.
-* A sink joins the default list once it is validated. After one release with CDC as the default, its Celery sink is
-  deprecated through the Open edX deprecation process and removed.
+  Celery sink (``EVENT_SINK_CLICKHOUSE_<MODEL>_ENABLED = False``), so that no change lands twice. An operator who
+  removes a sink from the list gets its Celery sink back, as it was configured before, until the Aspects major that
+  removes that Celery sink (see below).
+
+Each sink moves to CDC in three stages. Each stage ships in an Aspects release when it is ready, with a minimum gap
+so that operators have time to try it. Aspects majors follow breaking changes in Aspects, not Open edX named
+releases, so one named release can be supported by several Aspects majors.
+
+#. *Opt-in.* The connector setting and the list are off by default, so Celery stays the default, as today. Operators
+   can turn on the connector and choose the sinks.
+#. *CDC default*, no earlier than three months after opt-in and once the sink is validated (see below). The connector
+   setting is on by default and the sink is in the default list. Its Celery sink is marked deprecated through the Open
+   edX deprecation process, and operators can still remove the sink from the list and stay on Celery.
+#. *Removal*, no earlier than three months after CDC became the default. Removing the Celery sink is a breaking
+   change, so it ships in a new Aspects major. That major can support the same Open edX named release; an operator
+   who wants to stay on Celery stays on the previous major, which still supports it.
+
+Operators can therefore run either path on at least one Open edX named release.
+
+A sink is validated when:
+
+* it meets the requirements of *Same data, not the same rows*;
+* its integration test passes against the supported platform versions (see Supported platform versions);
+* the connector's maximum throughput, its memory under a real container limit, and a single transaction that changes
+  many rows of the sink's tables have been measured and compared against the baseline (see Context);
+* at least one production installation with a ClickHouse cluster has run the sink in the opt-in stage for the minimum
+  gap, without losing data and without affecting its MySQL. This covers a ClickHouse cluster and a busy primary,
+  which a laptop does not reproduce. If no installation does, the sink does not become the default.
 
 **Supported platform versions**
 
@@ -285,6 +322,8 @@ Consequences
   renamed column, an added column, GTIDs turned on under it) its container stayed running with no restarts while
   nothing replicated. Operators must alert on the detection that Aspects ships (see Decision) and watch the size of the
   copies.
+* Once the Celery sinks are removed, the MySQL requirements below apply to every Aspects installation, including on
+  managed MySQL; until then, they apply where CDC is on.
 * MySQL needs the binary log in ``ROW`` format with ``binlog_row_image = FULL`` (the MySQL 8 defaults, as in the MySQL
   that Tutor runs), a retention of several days, and a user with ``REPLICATION SLAVE``, ``REPLICATION CLIENT`` and
   ``SELECT``, created by the init job.
@@ -313,7 +352,14 @@ Consequences
   pathway sink.
 * Schema changes on a copied table, with DDL replay off, behave as follows:
 
-  * renaming a copied column makes Debezium's DDL parser fail, and nothing replicates for any table;
+  * renaming a copied column stops the replication for every table, and applying the matching copy migration, view
+    and column list afterwards does not resume it. The connector saves the rename in its schema history at once, but
+    its offset stays before the rename because the next rows fail to write, so every restart replays the rename on a
+    schema that already has it. With the copy migration, view and column list applied first, replication kept going,
+    but the renamed column arrived wrong for the rows written between the two changes. With
+    ``schema.history.internal.skip.unparseable.ddl`` the connector resumed by itself, but only when the platform
+    migrations ran before it picked up the new column list, and a Tutor upgrade starts the connector before the
+    migrations run, so that order cannot be guaranteed;
   * dropping a copied column raises no error: new rows arrive with the column empty, silently;
   * adding a column, with a plain ``ALTER TABLE`` as a Django migration does or with pt-online-schema-change, stops the
     replication when the table's columns are not listed (the connector fails every batch because the column is not in
@@ -323,7 +369,11 @@ Consequences
   When a platform release changes a copied table, the Aspects release that supports it must ship, together, an Alembic
   migration for the copy, a change to its materialized view and the updated column list. This is recurring manual
   work. An integration test for each sink moved to CDC, run against the platform release and changing a copied column,
-  is required to catch it before that platform release is supported (see Supported platform versions).
+  is required to catch it before that platform release is supported (see Supported platform versions). When the
+  platform release renames a copied column, the upgrade procedure is the usual upgrade of the platform and Aspects
+  followed by a new snapshot, and Aspects documents it for that release. In the test, the new snapshot recovered the
+  replication with nothing lost; it was run with the platform migrations first, not in the order of a Tutor upgrade,
+  and with no deletes while the replication was stopped, which a snapshot does not see (see above).
 * A pull request to platform-plugin-aspects creates the xAPI ``ExternalId`` at registration, with a backfill command.
 * Courses, course blocks and CCX keep the Celery sink of :doc:`0011_course_block_data`.
 
