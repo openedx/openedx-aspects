@@ -191,6 +191,24 @@ tables on its own. With those modes nothing replicates until a snapshot is run, 
 binary log was missing reach the copies only through that snapshot (deletes do not, see Consequences). Aspects
 documents how to run the snapshot at a time the operator chooses.
 
+The snapshot is configurable through Tutor settings:
+
+* its type (for example ``ASPECTS_PLATFORM_REPLICATION_SNAPSHOT_TYPE``):
+
+  * *incremental*, the default: the connector's incremental snapshot (Debezium's), triggered through a signal table in
+    the platform database. It reads the copied tables in chunks while the replication of new changes keeps going, and
+    holds no long transaction in MySQL. It does not recover a stopped replication (see Consequences). With GTIDs on,
+    it runs in Debezium's read-only mode and writes nothing to the signal table; without GTIDs, the connector writes to
+    it, which is why its MySQL user has write access to that table (see Consequences);
+  * *full*: the connector reads every copied table again in one long transaction, and holds the replication of new
+    changes until it ends;
+
+* for the incremental type, the number of rows read per chunk (for example
+  ``ASPECTS_PLATFORM_REPLICATION_SNAPSHOT_CHUNK_SIZE``, which sets Debezium's ``incremental.snapshot.chunk.size``,
+  1,024 by default).
+
+There is no setting for a pause between chunks: the pace of an incremental snapshot is set only by its chunk size.
+
 **Detecting a stopped replication**
 
 The connector does not exit when it stops replicating, so its container state does not show an outage (see
@@ -216,7 +234,7 @@ change in the binary log, so it adds rows that today's sinks miss:
 The extra rows are history, and the models that read the latest version of each record are not affected.
 
 A new snapshot must not write rows for records that did not change. At scale, a re-snapshot wrote about 2 rows per
-enrollment (see Context).
+enrollment (see Context), and so did an incremental snapshot.
 
 No row may be dropped because a record it needs from another copy, such as its user, is missing there.
 
@@ -326,7 +344,8 @@ Consequences
   managed MySQL; until then, they apply where CDC is on.
 * MySQL needs the binary log in ``ROW`` format with ``binlog_row_image = FULL`` (the MySQL 8 defaults, as in the MySQL
   that Tutor runs), a retention of several days, and a user with ``REPLICATION SLAVE``, ``REPLICATION CLIENT`` and
-  ``SELECT``, created by the init job.
+  ``SELECT``, plus write access to the incremental snapshot's signal table only. The init job creates the user and the
+  signal table in the platform database.
 * ``REPLICATION SLAVE`` is a global privilege: the connector's MySQL user can read every row change on the server,
   including password hashes and any other database on a shared MySQL, regardless of the column filter. Its credential
   is a high-value secret.
@@ -338,7 +357,8 @@ Consequences
 * For large installations the recommended layout is the connector reading from a MySQL read replica with
   ``log_replica_updates`` and GTIDs, which takes the snapshot and binary log reads off the primary. In the test, reading
   through a replica added about 0.03 s of lag (p50 0.358 s against 0.324 s from the primary). This needs a replica
-  that writes its own binary log, which Aurora replicas do not.
+  that writes its own binary log, which Aurora replicas do not. In the test, the incremental snapshot ran from the
+  replica in read-only mode, with the signal inserted in the primary, and left every record equal to MySQL.
 * On a MySQL failover without GTIDs, the saved position does not exist on the new server, so the connector takes a new
   snapshot (nothing lost; in the test it also wrote extra rows). With GTIDs on before the connector first starts, it
   resumes from its GTID set with no snapshot and no extra rows. Turning GTIDs on under a running connector makes it
@@ -370,10 +390,14 @@ Consequences
   migration for the copy, a change to its materialized view and the updated column list. This is recurring manual
   work. An integration test for each sink moved to CDC, run against the platform release and changing a copied column,
   is required to catch it before that platform release is supported (see Supported platform versions). When the
-  platform release renames a copied column, the upgrade procedure is the usual upgrade of the platform and Aspects
-  followed by a new snapshot, and Aspects documents it for that release. In the test, the new snapshot recovered the
-  replication with nothing lost; it was run with the platform migrations first, not in the order of a Tutor upgrade,
-  and with no deletes while the replication was stopped, which a snapshot does not see (see above).
+  platform release renames a copied column, the upgrade procedure is the usual upgrade of the platform and Aspects,
+  then emptying the connector's offset and schema history, followed by a new snapshot, and Aspects documents it for
+  that release. An incremental snapshot alone does not recover it: the stopped connector never reads the signal, which
+  sits in the binary log after the rename. In the test, run in the order of a Tutor upgrade (the connector with the new
+  column list first, then the platform migration, then the copy migration and view), with SQL instead of the real
+  migrations, both a full and an incremental snapshot after that reset left every enrollment equal to MySQL, including
+  the ones that arrived wrong between the changes. A row deleted while the replication was stopped stayed in the copy,
+  because a snapshot does not see deletes (see above).
 * A pull request to platform-plugin-aspects creates the xAPI ``ExternalId`` at registration, with a backfill command.
 * Courses, course blocks and CCX keep the Celery sink of :doc:`0011_course_block_data`.
 
